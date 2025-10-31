@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import itertools
+import logging
+import os
 import os.path
 from collections import defaultdict
 from dataclasses import dataclass
 from operator import itemgetter
+from typing import Any
+
+import toml
 
 from pants.backend.python.subsystems.python_tool_base import PythonToolBase
-from pants.backend.python.subsystems.setup import PythonSetup
+from pants.backend.python.subsystems.setup import LockfileGenerator, PythonSetup
 from pants.backend.python.target_types import (
     PythonRequirementFindLinksField,
     PythonRequirementResolveField,
@@ -28,6 +33,7 @@ from pants.backend.python.util_rules.pex_requirements import (
     ResolvePexConfigRequest,
     determine_resolve_pex_config,
 )
+from pants.backend.python.util_rules.uv import Uv
 from pants.core.goals.generate_lockfiles import (
     DEFAULT_TOOL_LOCKFILE,
     GenerateLockfile,
@@ -40,12 +46,14 @@ from pants.core.goals.generate_lockfiles import (
     WrappedGenerateLockfile,
 )
 from pants.core.goals.resolves import ExportableTool
+from pants.core.util_rules.external_tool import download_external_tool
 from pants.core.util_rules.lockfile_metadata import calculate_invalidation_digest
 from pants.engine.fs import CreateDigest, Digest, FileContent, MergeDigests
 from pants.engine.internals.synthetic_targets import SyntheticAddressMaps, SyntheticTargetsRequest
 from pants.engine.internals.target_adaptor import TargetAdaptor
 from pants.engine.intrinsics import create_digest, get_digest_contents, merge_digests
-from pants.engine.process import ProcessCacheScope, fallible_to_exec_result_or_raise
+from pants.engine.platform import Platform
+from pants.engine.process import Process, ProcessCacheScope, fallible_to_exec_result_or_raise
 from pants.engine.rules import collect_rules, implicitly, rule
 from pants.engine.target import AllTargets
 from pants.engine.unions import UnionMembership, UnionRule
@@ -54,6 +62,9 @@ from pants.util.docutil import bin_name
 from pants.util.logging import LogLevel
 from pants.util.ordered_set import FrozenOrderedSet
 from pants.util.pip_requirement import PipRequirement
+from pants.util.strutil import softwrap
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -102,6 +113,8 @@ async def generate_lockfile(
     generate_lockfiles_subsystem: GenerateLockfilesSubsystem,
     python_setup: PythonSetup,
     pex_subsystem: PexSubsystem,
+    uv: Uv,
+    platform: Platform,
 ) -> GenerateLockfileResult:
     if not req.requirements:
         raise ValueError(
@@ -109,69 +122,219 @@ async def generate_lockfile(
         )
 
     pip_args_setup = await _setup_pip_args_and_constraints_file(req.resolve_name)
-    header_delimiter = "//"
+    # Pylock uses "#" for comments (TOML format), PEX uses "//" (JSON format)
+    header_delimiter = "#" if python_setup.lockfile_generator is LockfileGenerator.PYLOCK else "//"
 
-    python = await find_interpreter(req.interpreter_constraints, **implicitly())
+    if python_setup.lockfile_generator is LockfileGenerator.PYLOCK:
+        # Validate that the lockfile filename matches uv's requirements for pylock.toml format.
+        # uv lock requires the filename to start with "pylock." and end with ".toml"
+        lockfile_basename = os.path.basename(req.lockfile_dest)
+        if not (lockfile_basename.startswith("pylock.") and lockfile_basename.endswith(".toml")):
+            raise ValueError(
+                softwrap(
+                    f"""
+                    When using `[python].lockfile_generator = "pylock"`, the lockfile filename must
+                    start with `pylock.` and end with `.toml` (e.g., `pylock.toml`, `pylock.python-default.toml`).
 
-    result = await fallible_to_exec_result_or_raise(
-        **implicitly(
-            PexCliProcess(
-                subcommand=("lock", "create"),
-                extra_args=(
-                    f"--output={req.lockfile_dest}",
-                    # See https://github.com/pantsbuild/pants/issues/12458. For now, we always
-                    # generate universal locks because they have the best compatibility. We may
-                    # want to let users change this, as `style=strict` is safer.
-                    "--style=universal",
-                    "--pip-version",
-                    python_setup.pip_version,
-                    "--resolver-version",
-                    "pip-2020-resolver",
-                    "--preserve-pip-download-log",
-                    "pex-pip-download.log",
-                    # PEX files currently only run on Linux and Mac machines; so we hard code this
-                    # limit on lock universality to avoid issues locking due to irrelevant
-                    # Windows-only dependency issues. See this Pex issue that originated from a
-                    # Pants user issue presented in Slack:
-                    #   https://github.com/pex-tool/pex/issues/1821
-                    #
-                    # At some point it will probably make sense to expose `--target-system` for
-                    # configuration.
-                    "--target-system",
-                    "linux",
-                    "--target-system",
-                    "mac",
-                    # This makes diffs more readable when lockfiles change.
-                    "--indent=2",
-                    f"--python-path={python.path}",
-                    *(f"--find-links={link}" for link in req.find_links),
-                    *pip_args_setup.args,
-                    *req.interpreter_constraints.generate_pex_arg_list(),
-                    *(
-                        f"--override={override}"
-                        for override in pip_args_setup.resolve_config.overrides
-                    ),
-                    *req.requirements,
-                ),
-                additional_input_digest=pip_args_setup.digest,
-                output_files=(req.lockfile_dest,),
-                description=f"Generate lockfile for {req.resolve_name}",
-                # Instead of caching lockfile generation with LMDB, we instead use the invalidation
-                # scheme from `lockfile_metadata.py` to check for stale/invalid lockfiles. This is
-                # necessary so that our invalidation is resilient to deleting LMDB or running on a
-                # new machine.
-                #
-                # We disable caching with LMDB so that when you generate a lockfile, you always get
-                # the most up-to-date snapshot of the world. This is generally desirable and also
-                # necessary to avoid an awkward edge case where different developers generate
-                # different lockfiles even when generating at the same time. See
-                # https://github.com/pantsbuild/pants/issues/12591.
-                cache_scope=ProcessCacheScope.PER_SESSION,
+                    The lockfile path for resolve `{req.resolve_name}` is `{req.lockfile_dest}`, which
+                    doesn't match this requirement.
+
+                    Please update `[python].resolves.{req.resolve_name}` to use a filename like
+                    `pylock.toml` or update the filename to match the required pattern.
+                    """
+                )
+            )
+
+        uv_python_version = req.interpreter_constraints.minimum_python_version(
+            python_setup.interpreter_versions_universe
+        )
+
+        uv_tool = await download_external_tool(uv.get_request(platform))
+        uv_tool_relpath = "uv"
+
+        uv_exe_path = os.path.join(uv_tool_relpath, uv_tool.exe.lstrip("./"))
+
+        # Build complete pyproject.toml with all dependencies and configuration
+        pyproject_toml = "pyproject.toml"
+
+        pyproject_dict: dict[str, Any] = {
+            "project": {
+                "name": "pants-lockfile-generator",
+                "version": "0.0.0",
+                "requires-python": f">={uv_python_version or '3.7'}",
+                "dependencies": list(req.requirements),
+            },
+        }
+
+        tool_uv = {}
+
+        # Add override-dependencies section if we have overrides
+        if pip_args_setup.resolve_config.overrides:
+            tool_uv["override-dependencies"] = list(pip_args_setup.resolve_config.overrides)
+
+        # Add constraint-dependencies section if we have constraints
+        if pip_args_setup.resolve_config.constraints_file:
+            tool_uv["constraint-dependencies"] = [
+                str(constraint)
+                for constraint in pip_args_setup.resolve_config.constraints_file.constraints
+            ]
+
+        if tool_uv:
+            pyproject_dict["tool"] = {"uv": tool_uv}
+
+        # Serialize to TOML
+        pyproject_toml_content = toml.dumps(pyproject_dict)
+        pyproject_digest = await create_digest(
+            CreateDigest([FileContent(pyproject_toml, pyproject_toml_content.encode())])
+        )
+
+        # Merge input digests (including constraints file if present)
+        input_digests = [pyproject_digest]
+        if pip_args_setup.resolve_config.constraints_file:
+            input_digests.append(pip_args_setup.resolve_config.constraints_file.digest)
+        current = await merge_digests(MergeDigests(tuple(input_digests)))
+
+        # Build uv lock args from resolve config
+        uv_lock_args: list[str] = ["lock"]
+
+        # Map Python version
+        if uv_python_version:
+            uv_lock_args.extend(["--python", uv_python_version])
+
+        # Map indexes
+        if pip_args_setup.resolve_config.indexes:
+            # First index is the default, rest are extra indexes
+            for i, index in enumerate(pip_args_setup.resolve_config.indexes):
+                if i == 0:
+                    uv_lock_args.extend(["--default-index", index])
+                else:
+                    uv_lock_args.extend(["--index", index])
+
+        # Map find-links
+        for fl in pip_args_setup.resolve_config.find_links:
+            uv_lock_args.extend(["--find-links", fl])
+
+        # Map no-binary
+        if pip_args_setup.resolve_config.no_binary:
+            for pkg in pip_args_setup.resolve_config.no_binary:
+                uv_lock_args.extend(["--no-binary-package", pkg])
+
+        # Map only-binary using --no-build (equivalent to --only-binary in pip)
+        if pip_args_setup.resolve_config.only_binary:
+            # Check if :all: is in the list (which means all packages)
+            if ":all:" in pip_args_setup.resolve_config.only_binary:
+                uv_lock_args.append("--no-build")
+            else:
+                # For specific packages, use --no-build-package
+                for pkg in pip_args_setup.resolve_config.only_binary:
+                    uv_lock_args.extend(["--no-build-package", pkg])
+
+        # Use uv lock to generate lockfile from pyproject.toml
+        uv_lock_argv = [
+            uv_exe_path,
+            *uv_lock_args,
+        ]
+        uv_lock_result = await fallible_to_exec_result_or_raise(
+            **implicitly(
+                Process(
+                    argv=tuple(uv_lock_argv),
+                    input_digest=current,
+                    output_files=("uv.lock",),
+                    description=f"Generate lockfile for {req.resolve_name}",
+                    level=LogLevel.DEBUG,
+                    cache_scope=ProcessCacheScope.PER_SESSION,
+                    immutable_input_digests={uv_tool_relpath: uv_tool.digest},
+                )
             )
         )
-    )
-    maybe_log_pex_stderr(result.stderr, pex_subsystem.verbosity)
+        current = await merge_digests(MergeDigests((current, uv_lock_result.output_digest)))
 
+        # Now use uv export to generate pylock.toml from the project's lockfile
+        uv_export_argv = [
+            uv_exe_path,
+            "export",
+            "-q",
+            "--format",
+            "pylock.toml",
+            "--no-emit-project",
+            "-o",
+            req.lockfile_dest,
+        ]
+        result = await fallible_to_exec_result_or_raise(
+            **implicitly(
+                Process(
+                    argv=tuple(uv_export_argv),
+                    input_digest=current,
+                    output_files=(req.lockfile_dest,),
+                    description=f"Export pylock.toml for {req.resolve_name}",
+                    level=LogLevel.DEBUG,
+                    cache_scope=ProcessCacheScope.PER_SESSION,
+                    immutable_input_digests={uv_tool_relpath: uv_tool.digest},
+                )
+            )
+        )
+    else:
+        python = await find_interpreter(req.interpreter_constraints, **implicitly())
+
+        result = await fallible_to_exec_result_or_raise(
+            **implicitly(
+                PexCliProcess(
+                    subcommand=("lock", "create"),
+                    extra_args=(
+                        f"--output={req.lockfile_dest}",
+                        # See https://github.com/pantsbuild/pants/issues/12458. For now, we always
+                        # generate universal locks because they have the best compatibility. We may
+                        # want to let users change this, as `style=strict` is safer.
+                        "--style=universal",
+                        "--pip-version",
+                        python_setup.pip_version,
+                        "--resolver-version",
+                        "pip-2020-resolver",
+                        "--preserve-pip-download-log",
+                        "pex-pip-download.log",
+                        # PEX files currently only run on Linux and Mac machines; so we hard code this
+                        # limit on lock universality to avoid issues locking due to irrelevant
+                        # Windows-only dependency issues. See this Pex issue that originated from a
+                        # Pants user issue presented in Slack:
+                        #   https://github.com/pex-tool/pex/issues/1821
+                        #
+                        # At some point it will probably make sense to expose `--target-system` for
+                        # configuration.
+                        "--target-system",
+                        "linux",
+                        "--target-system",
+                        "mac",
+                        # This makes diffs more readable when lockfiles change.
+                        "--indent=2",
+                        f"--python-path={python.path}",
+                        *(f"--find-links={link}" for link in req.find_links),
+                        *pip_args_setup.args,
+                        *req.interpreter_constraints.generate_pex_arg_list(),
+                        *(
+                            f"--override={override}"
+                            for override in pip_args_setup.resolve_config.overrides
+                        ),
+                        *req.requirements,
+                    ),
+                    additional_input_digest=pip_args_setup.digest,
+                    output_files=(req.lockfile_dest,),
+                    description=f"Generate lockfile for {req.resolve_name}",
+                    # Instead of caching lockfile generation with LMDB, we instead use the invalidation
+                    # scheme from `lockfile_metadata.py` to check for stale/invalid lockfiles. This is
+                    # necessary so that our invalidation is resilient to deleting LMDB or running on a
+                    # new machine.
+                    #
+                    # We disable caching with LMDB so that when you generate a lockfile, you always get
+                    # the most up-to-date snapshot of the world. This is generally desirable and also
+                    # necessary to avoid an awkward edge case where different developers generate
+                    # different lockfiles even when generating at the same time. See
+                    # https://github.com/pantsbuild/pants/issues/12591.
+                    cache_scope=ProcessCacheScope.PER_SESSION,
+                )
+            )
+        )
+
+        maybe_log_pex_stderr(result.stderr, pex_subsystem.verbosity)
     metadata = PythonLockfileMetadata.new(
         valid_for_interpreter_constraints=req.interpreter_constraints,
         requirements={
@@ -214,8 +377,18 @@ async def generate_lockfile(
         )
     else:
         initial_lockfile_digest_contents = await get_digest_contents(result.output_digest)
+        # Find the lockfile content (it may be at req.lockfile_dest or lock.json depending on path)
+        lockfile_content = None
+        for content in initial_lockfile_digest_contents:
+            if content.path == req.lockfile_dest or content.path == "lock.json":
+                lockfile_content = content.content
+                break
+        if lockfile_content is None:
+            raise ValueError(
+                f"Could not find lockfile output in {[c.path for c in initial_lockfile_digest_contents]}"
+            )
         lockfile_with_header = metadata.add_header_to_lockfile(
-            initial_lockfile_digest_contents[0].content,
+            lockfile_content,
             regenerate_command=regenerate_command,
             delimeter=header_delimiter,
         )

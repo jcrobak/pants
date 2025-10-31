@@ -40,6 +40,7 @@ class InvalidLockfileBehavior(enum.Enum):
 class LockfileGenerator(enum.Enum):
     PEX = "pex"
     POETRY = "poetry"
+    PYLOCK = "pylock"
 
 
 RESOLVE_OPTION_KEY__DEFAULT = "__default__"
@@ -303,6 +304,33 @@ class PythonSetup(Subsystem):
 
             N.B.: The `latest` value selects the latest of the choices listed by PEX which is not
             necessarily the latest Pip version released on PyPI.
+            """
+        ),
+        advanced=True,
+    )
+    lockfile_generator = EnumOption(
+        default=LockfileGenerator.PEX,
+        help=softwrap(
+            """
+            Select the implementation used to generate Python lockfiles.
+
+            The default `pex` uses Pex to directly create lockfiles. Setting this to `pylock`
+            uses `uv` to install dependencies into a virtual environment and then exports them
+            in pylock.toml format (PEP 751). This format supports efficient lockfile subsetting
+            similar to PEX lockfiles.
+            """
+        ),
+        advanced=True,
+    )
+    uv_lock_platforms = StrListOption(
+        default=[],
+        help=softwrap(
+            """
+            Additional uv `--python-platform` triplets to preinstall wheels into foreign
+            virtualenvs when generating lockfiles.
+
+            By default, only a native virtualenv is prepared. Use this to add foreign
+            platforms like `aarch64-unknown-linux-gnu`.
             """
         ),
         advanced=True,
