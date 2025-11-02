@@ -8,13 +8,16 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import PurePath
 from typing import Any
 
+import toml
 from packaging.version import Version, parse
 
 from pants.backend.python.util_rules.pex_requirements import (
     LoadedLockfileRequest,
     Lockfile,
+    is_pylock_path,
     load_lockfile,
     strip_comments_from_pex_json_lockfile,
 )
@@ -41,6 +44,29 @@ class PythonRequirementVersion:
 
     def __getattr__(self, key: str) -> Any:
         return getattr(self._parsed, key)
+
+
+def _pylock_requirements(
+    lockfile_data: Mapping[str, Any] | None, path: str | None = None
+) -> LockfilePackages:
+    """Extract requirements from a pylock.toml structure."""
+    if not lockfile_data:
+        return LockfilePackages({})
+
+    try:
+        # pylock.toml uses [[packages]] array structure (PEP 751)
+        packages = lockfile_data.get("packages", [])
+        requirements = {
+            PackageName(pkg["name"]): PythonRequirementVersion.parse(pkg["version"])
+            for pkg in packages
+            if "name" in pkg and "version" in pkg
+        }
+    except (KeyError, ValueError) as e:
+        if path:
+            logger.warning(f"{path}: Failed to parse pylock.toml: {e}")
+        requirements = {}
+
+    return LockfilePackages(requirements)
 
 
 def _pex_lockfile_requirements(
@@ -81,10 +107,19 @@ async def _parse_lockfile(lockfile: Lockfile) -> FrozenDict[str, Any] | None:
 
 
 async def _parse_lockfile_content(content: bytes, url: str) -> FrozenDict[str, Any] | None:
+    # Detect if this is a pylock.toml file
+    path = PurePath(url)
+    is_pylock = is_pylock_path(path.as_posix())
+
     try:
-        parsed_lockfile = json.loads(content)
+        if is_pylock:
+            # Parse as TOML
+            parsed_lockfile = toml.loads(content.decode())
+        else:
+            # Parse as JSON (PEX format)
+            parsed_lockfile = json.loads(content)
         return FrozenDict.deep_freeze(parsed_lockfile)
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, toml.TomlDecodeError, UnicodeDecodeError) as e:
         logger.debug(f"{url}: Failed to parse lockfile contents: {e}")
         return None
 
@@ -94,7 +129,13 @@ async def _generate_python_lockfile_diff(
 ) -> LockfileDiff:
     new_digest_contents = await get_digest_contents(digest)
     new_content = next(c for c in new_digest_contents if c.path == path).content
-    new_content = strip_comments_from_pex_json_lockfile(new_content)
+
+    # For JSON, strip // comments before parsing (they're not valid JSON).
+    # For TOML, comments are valid syntax - the parser will ignore them automatically.
+    is_pylock = is_pylock_path(path)
+    if not is_pylock:
+        new_content = strip_comments_from_pex_json_lockfile(new_content)
+
     new = await _parse_lockfile_content(new_content, path)
     old = await _parse_lockfile(
         Lockfile(
@@ -103,9 +144,18 @@ async def _generate_python_lockfile_diff(
             resolve_name=resolve_name,
         )
     )
+
+    # Use appropriate parser based on lockfile format
+    if is_pylock:
+        old_requirements = _pylock_requirements(old, path)
+        new_requirements = _pylock_requirements(new, path)
+    else:
+        old_requirements = _pex_lockfile_requirements(old)
+        new_requirements = _pex_lockfile_requirements(new, path)
+
     return LockfileDiff.create(
         path=path,
         resolve_name=resolve_name,
-        old=_pex_lockfile_requirements(old),
-        new=_pex_lockfile_requirements(new, path),
+        old=old_requirements,
+        new=new_requirements,
     )

@@ -261,7 +261,9 @@ async def load_lockfile(
         )
         if is_pylock:
             data = toml.loads(lock_bytes.decode())
-            requirement_estimate = len(data["packages"])
+            # pylock.toml uses [[packages]] array structure (PEP 751)
+            # When parsed, this becomes a list at the "packages" key (plural)
+            requirement_estimate = len(data.get("packages", []))
         elif is_pex_native:
             requirement_estimate = _pex_lockfile_requirement_count(lock_bytes)
         else:
@@ -277,7 +279,9 @@ async def load_lockfile(
             if is_pylock:
                 header_delimiter = "#"
                 data = toml.loads(lock_bytes.decode())
-                requirement_estimate = len(data["packages"])
+                # pylock.toml uses [[packages]] array structure (PEP 751)
+                # When parsed, this becomes a list at the "packages" key (plural)
+                requirement_estimate = len(data.get("packages", []))
             else:
                 header_delimiter = "//"
                 stripped_lock_bytes = strip_comments_from_pex_json_lockfile(lock_bytes)
