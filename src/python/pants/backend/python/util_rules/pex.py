@@ -41,6 +41,11 @@ from pants.backend.python.util_rules.pex_requirements import (
     LoadedLockfile,
     LoadedLockfileRequest,
     Lockfile,
+)
+from pants.backend.python.util_rules.pex_requirements import (
+    PexRequirements as PexRequirements,  # Explicit re-export.
+)
+from pants.backend.python.util_rules.pex_requirements import (
     Resolve,
     ResolvePexConfigRequest,
     determine_resolve_pex_config,
@@ -49,14 +54,14 @@ from pants.backend.python.util_rules.pex_requirements import (
     load_lockfile,
     validate_metadata,
 )
-from pants.backend.python.util_rules.pex_requirements import (
-    PexRequirements as PexRequirements,  # Explicit re-export.
-)
+from pants.backend.python.util_rules.uv import Uv
 from pants.build_graph.address import Address
 from pants.core.environments.target_types import EnvironmentTarget
 from pants.core.target_types import FileSourceField, ResourceSourceField
-from pants.core.util_rules.stripped_source_files import StrippedFileNameRequest, strip_file_name
+from pants.core.util_rules.external_tool import download_external_tool
+from pants.core.util_rules.stripped_source_files import StrippedFileNameRequest
 from pants.core.util_rules.stripped_source_files import rules as stripped_source_rules
+from pants.core.util_rules.stripped_source_files import strip_file_name
 from pants.core.util_rules.system_binaries import BashBinary
 from pants.engine.addresses import UnparsedAddressInputs
 from pants.engine.collection import Collection, DeduplicatedCollection
@@ -71,6 +76,7 @@ from pants.engine.internals.graph import (
 from pants.engine.internals.graph import transitive_targets as transitive_targets_get
 from pants.engine.internals.native_engine import Snapshot
 from pants.engine.intrinsics import add_prefix, create_digest, digest_to_snapshot, merge_digests
+from pants.engine.platform import Platform
 from pants.engine.process import (
     Process,
     ProcessCacheScope,
@@ -478,11 +484,116 @@ async def _determine_pex_python_and_platforms(request: PexRequest) -> _BuildPexP
         )
 
 
+@dataclass(frozen=True)
+class _UvVenvRequest:
+    """Request to build a uv venv for a specific platform using a pylock file."""
+
+    lockfile_digest: Digest
+    lockfile_path: str
+    platform: Platform
+    interpreter_constraints: InterpreterConstraints
+    python_setup: PythonSetup
+
+    def __hash__(self) -> int:
+        return hash((self.lockfile_path, self.platform.value, tuple(self.interpreter_constraints)))
+
+
+@dataclass(frozen=True)
+class _UvVenv:
+    """A pre-built uv venv for a specific platform."""
+
+    digest: Digest
+    venv_path: str
+
+
+@rule
+async def build_uv_venv_for_platform(
+    request: _UvVenvRequest, uv: Uv, execution_platform: Platform
+) -> _UvVenv:
+    """Build a uv venv for a specific platform using a pylock file."""
+    # Map Pants Platform to uv platform format
+    platform_to_uv_map = {
+        Platform.linux_x86_64: "x86_64-unknown-linux-gnu",
+        Platform.linux_arm64: "aarch64-unknown-linux-gnu",
+        Platform.macos_x86_64: "x86_64-apple-darwin",
+        Platform.macos_arm64: "aarch64-apple-darwin",
+    }
+    target_platform = request.platform
+    uv_platform = platform_to_uv_map.get(target_platform)
+    if not uv_platform:
+        # If platform not supported, return empty venv (will fall back to normal resolution)
+        return _UvVenv(EMPTY_DIGEST, "")
+
+    uv_tool = await download_external_tool(uv.get_request(execution_platform))
+    uv_tool_relpath = "uv"
+    uv_exe_path = os.path.join(uv_tool_relpath, uv_tool.exe.lstrip("./"))
+
+    venv_dir = f"venv_{target_platform.value}"
+    venv_bin = os.path.join(venv_dir, "bin", "python")
+
+    # Get Python version from interpreter constraints to match lockfile generation
+    uv_python_version = request.interpreter_constraints.minimum_python_version(
+        request.python_setup.interpreter_versions_universe
+    )
+
+    # Build venv using uv
+    # Step 1: Create venv with the correct Python version
+    venv_create_args = [uv_exe_path, "venv", venv_dir]
+    if uv_python_version:
+        # Use the Python version that matches the lockfile to avoid compatibility issues
+        venv_create_args.extend(["--python", uv_python_version])
+
+    venv_create_process = Process(
+        argv=tuple(venv_create_args),
+        input_digest=request.lockfile_digest,
+        output_directories=(venv_dir,),
+        description=f"Create uv venv for {target_platform.value} with Python {uv_python_version or 'default'}",
+        immutable_input_digests={uv_tool_relpath: uv_tool.digest},
+        cache_scope=ProcessCacheScope.SUCCESSFUL,
+    )
+    venv_create_result = await fallible_to_exec_result_or_raise(**implicitly({venv_create_process: Process}))
+    current_digest = venv_create_result.output_digest
+
+    # Step 2: Install from pylock
+    # Merge lockfile digest back into current_digest so the lockfile is available at lockfile_path
+    # The lockfile needs to be accessible in the sandbox for uv pip install -r
+    current_digest = await merge_digests(
+        MergeDigests((current_digest, request.lockfile_digest))
+    )
+
+    install_args = [
+        uv_exe_path,
+        "pip",
+        "install",
+        "--python",
+        venv_bin,
+        "-r",
+        request.lockfile_path,
+    ]
+    # For cross-platform builds, specify the target platform
+    localhost_platform = Platform.create_for_localhost()
+    if target_platform != execution_platform or target_platform != localhost_platform:
+        install_args.extend(["--python-platform", uv_platform])
+
+    install_process = Process(
+        argv=tuple(install_args),
+        input_digest=current_digest,
+        output_directories=(venv_dir,),
+        description=f"Install dependencies into venv for {target_platform.value}",
+        immutable_input_digests={uv_tool_relpath: uv_tool.digest},
+        cache_scope=ProcessCacheScope.SUCCESSFUL,
+    )
+    install_result = await fallible_to_exec_result_or_raise(**implicitly({install_process: Process}))
+
+    return _UvVenv(install_result.output_digest, venv_dir)
+
+
 @dataclass
 class _BuildPexRequirementsSetup:
     digests: list[Digest]
     argv: list[str]
     concurrency_available: int
+    use_venv_repos: bool = False
 
 
 @dataclass(frozen=True)
@@ -561,7 +672,7 @@ async def _get_entire_lockfile_and_requirements(
 
 @rule
 async def _setup_pex_requirements(
-    request: PexRequest, python_setup: PythonSetup
+    request: PexRequest, python_setup: PythonSetup, platform: Platform, uv: Uv
 ) -> _BuildPexRequirementsSetup:
     resolve_name: str | None
     if isinstance(request.requirements, EntireLockfile):
@@ -584,21 +695,67 @@ async def _setup_pex_requirements(
         request.requirements
     )
     if loaded_lockfile:
-        argv = (
-            [
-                "--pylock" if is_pylock_path(loaded_lockfile.lockfile_path) else "--lock",
-                loaded_lockfile.lockfile_path,
+        venv_repos: list[str] = []
+        venv_digests: list[Digest] = []
+        use_venv_repos = False
+
+        # For pylock files, try to build venvs to speed up PEX creation
+        # Only build venvs if we're not targeting cross-platform builds
+        if (
+            is_pylock_path(loaded_lockfile.lockfile_path)
+            and loaded_lockfile.is_pex_native
+            and not request.platforms
+            and not request.complete_platforms
+        ):
+            # Build venv only for execution platform
+            # Get interpreter constraints from lockfile metadata, or use request constraints
+            venv_interpreter_constraints = request.interpreter_constraints
+            if loaded_lockfile.metadata:
+                venv_interpreter_constraints = loaded_lockfile.metadata.valid_for_interpreter_constraints
+
+            venv_request = _UvVenvRequest(
+                lockfile_digest=loaded_lockfile.lockfile_digest,
+                lockfile_path=loaded_lockfile.lockfile_path,
+                platform=platform,  # Use execution platform only
+                interpreter_constraints=venv_interpreter_constraints,
+                python_setup=python_setup,
+            )
+            venv = await build_uv_venv_for_platform(venv_request, **implicitly())
+            if venv.venv_path:
+                # Ensure venv path ends with / as pex expects
+                venv_path = venv.venv_path if venv.venv_path.endswith("/") else f"{venv.venv_path}/"
+                venv_repos.append(f"--venv-repository={venv_path}")
+                venv_digests.append(venv.digest)
+                use_venv_repos = True
+
+        # When using venv repositories, omit lockfile args and pass requirements directly
+        if use_venv_repos and complete_req_strings:
+            argv = [
+                *complete_req_strings,
+                *venv_repos,
+                "--venv",
                 *pex_lock_resolver_args,
             ]
-            if loaded_lockfile.is_pex_native
-            # We use pip to resolve a requirements.txt pseudo-lockfile, possibly with hashes.
-            else [
-                "--requirement",
-                loaded_lockfile.lockfile_path,
-                "--no-transitive",
-                *pip_resolver_args,
-            ]
-        )
+            all_digests = [loaded_lockfile.lockfile_digest] + venv_digests
+        else:
+            # Normal lockfile usage
+            argv = (
+                [
+                    "--pylock" if is_pylock_path(loaded_lockfile.lockfile_path) else "--lock",
+                    loaded_lockfile.lockfile_path,
+                    *pex_lock_resolver_args,
+                ]
+                if loaded_lockfile.is_pex_native
+                # We use pip to resolve a requirements.txt pseudo-lockfile, possibly with hashes.
+                else [
+                    "--requirement",
+                    loaded_lockfile.lockfile_path,
+                    "--no-transitive",
+                    *pip_resolver_args,
+                ]
+            )
+            all_digests = [loaded_lockfile.lockfile_digest]
+
         if loaded_lockfile.metadata and complete_req_strings:
             validate_metadata(
                 loaded_lockfile.metadata,
@@ -614,7 +771,7 @@ async def _setup_pex_requirements(
             )
 
         return _BuildPexRequirementsSetup(
-            [loaded_lockfile.lockfile_digest], argv, loaded_lockfile.requirement_estimate
+            all_digests, argv, loaded_lockfile.requirement_estimate, use_venv_repos=use_venv_repos
         )
 
     assert isinstance(request.requirements, PexRequirements)
@@ -644,6 +801,38 @@ async def _setup_pex_requirements(
         if not reqs_info.req_strings:
             return _BuildPexRequirementsSetup([], [], concurrency_available)
 
+        venv_repos: list[str] = []
+        venv_digests: list[Digest] = []
+        use_venv_repos = False
+
+        # For pylock files, try to build venvs to speed up PEX creation
+        # Only build venvs if we're not targeting cross-platform builds
+        if (
+            is_pylock_path(loaded_lockfile.lockfile_path)
+            and not request.platforms
+            and not request.complete_platforms
+        ):
+            # Build venv only for execution platform
+            # Get interpreter constraints from lockfile metadata, or use request constraints
+            venv_interpreter_constraints = request.interpreter_constraints
+            if loaded_lockfile.metadata:
+                venv_interpreter_constraints = loaded_lockfile.metadata.valid_for_interpreter_constraints
+
+            venv_request = _UvVenvRequest(
+                lockfile_digest=loaded_lockfile.lockfile_digest,
+                lockfile_path=loaded_lockfile.lockfile_path,
+                platform=platform,  # Use execution platform only
+                interpreter_constraints=venv_interpreter_constraints,
+                python_setup=python_setup,
+            )
+            venv = await build_uv_venv_for_platform(venv_request, **implicitly())
+            if venv.venv_path:
+                # Ensure venv path ends with / as pex expects
+                venv_path = venv.venv_path if venv.venv_path.endswith("/") else f"{venv.venv_path}/"
+                venv_repos.append(f"--venv-repository={venv_path}")
+                venv_digests.append(venv.digest)
+                use_venv_repos = True
+
         if loaded_lockfile.metadata:
             validate_metadata(
                 loaded_lockfile.metadata,
@@ -660,15 +849,29 @@ async def _setup_pex_requirements(
                 resolve_config=resolve_config,
             )
 
-        return _BuildPexRequirementsSetup(
-            [loaded_lockfile.lockfile_digest],
-            [
+        # When using venv repositories, omit lockfile args and pass requirements directly
+        if use_venv_repos:
+            argv = [
+                *reqs_info.req_strings,
+                *venv_repos,
+                "--venv",
+                *pex_lock_resolver_args,
+            ]
+            all_digests = [loaded_lockfile.lockfile_digest] + venv_digests
+        else:
+            argv = [
                 *reqs_info.req_strings,
                 "--pylock" if is_pylock_path(loaded_lockfile.lockfile_path) else "--lock",
                 loaded_lockfile.lockfile_path,
                 *pex_lock_resolver_args,
-            ],
+            ]
+            all_digests = [loaded_lockfile.lockfile_digest]
+
+        return _BuildPexRequirementsSetup(
+            all_digests,
+            argv,
             concurrency_available,
+            use_venv_repos=use_venv_repos,
         )
 
     # We use pip to perform a normal resolve.
@@ -752,7 +955,10 @@ async def build_pex(
         *request.additional_args,
     ]
 
-    argv.extend(pex_python_setup.argv)
+    # When using venv repositories, skip Python/platform args since the venv's interpreter
+    # is implicitly the target (pex doesn't allow custom targets with venv repos)
+    if not requirements_setup.use_venv_repos:
+        argv.extend(pex_python_setup.argv)
 
     if request.main is not None:
         argv.extend(request.main.iter_pex_args())
