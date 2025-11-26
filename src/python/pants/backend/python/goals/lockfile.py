@@ -33,7 +33,7 @@ from pants.backend.python.util_rules.pex_requirements import (
     ResolvePexConfigRequest,
     determine_resolve_pex_config,
 )
-from pants.backend.python.util_rules.uv import Uv
+from pants.backend.python.util_rules.uv import get_uv
 from pants.core.goals.generate_lockfiles import (
     DEFAULT_TOOL_LOCKFILE,
     GenerateLockfile,
@@ -46,7 +46,6 @@ from pants.core.goals.generate_lockfiles import (
     WrappedGenerateLockfile,
 )
 from pants.core.goals.resolves import ExportableTool
-from pants.core.util_rules.external_tool import download_external_tool
 from pants.core.util_rules.lockfile_metadata import calculate_invalidation_digest
 from pants.engine.fs import CreateDigest, Digest, FileContent, MergeDigests
 from pants.engine.internals.synthetic_targets import SyntheticAddressMaps, SyntheticTargetsRequest
@@ -107,50 +106,12 @@ async def _setup_pip_args_and_constraints_file(resolve_name: str) -> _PipArgsAnd
     return _PipArgsAndConstraintsSetup(resolve_config, tuple(args), input_digest)
 
 
-async def _detect_execution_platform(configured_platform: Platform) -> Platform:
-    """Detect the actual execution platform at runtime.
-
-    This handles cases where podman/Docker doesn't respect the platform setting
-    (e.g., image is amd64/x86_64 but container runs as aarch64).
-    """
-    # Run uname -m to detect actual architecture
-    uname_result = await fallible_to_exec_result_or_raise(
-        **implicitly(
-            Process(
-                ["uname", "-m"],
-                description="Detect execution platform architecture",
-                level=LogLevel.DEBUG,
-                cache_scope=ProcessCacheScope.PER_SESSION,
-            )
-        )
-    )
-    arch = uname_result.stdout.strip().decode().lower()
-
-    # Map uname -m output to Platform
-    # For Linux, we only care about the architecture
-    if configured_platform.value.startswith("linux_"):
-        if arch in ("x86_64", "amd64"):
-            return Platform.linux_x86_64
-        elif arch in ("aarch64", "arm64"):
-            return Platform.linux_arm64
-        # If we can't detect, fall back to configured platform
-        logger.warning(
-            f"Could not detect execution platform from uname -m output '{arch}', "
-            f"using configured platform {configured_platform}"
-        )
-        return configured_platform
-
-    # For macOS, use configured platform (uname detection happens at host level)
-    return configured_platform
-
-
 @rule(desc="Generate Python lockfile", level=LogLevel.DEBUG)
 async def generate_lockfile(
     req: GeneratePythonLockfile,
     generate_lockfiles_subsystem: GenerateLockfilesSubsystem,
     python_setup: PythonSetup,
     pex_subsystem: PexSubsystem,
-    uv: Uv,
     platform: Platform,
 ) -> GenerateLockfileResult:
     if not req.requirements:
@@ -186,14 +147,11 @@ async def generate_lockfile(
             python_setup.interpreter_versions_universe
         )
 
-        # Detect the actual execution platform at runtime to handle cases where
-        # podman/Docker doesn't respect the platform setting (e.g., configured as x86_64
-        # but actually running as aarch64)
-        actual_platform = await _detect_execution_platform(platform)
-        uv_tool = await download_external_tool(uv.get_request(actual_platform))
-        uv_tool_relpath = "uv"
-
-        uv_exe_path = os.path.join(uv_tool_relpath, uv_tool.exe.lstrip("./"))
+        # Use system binary approach (similar to Docker) to find uv on the system.
+        # This is necessary for cross-platform builds where the downloaded binary may not
+        # match the execution environment (e.g., x86_64 image running on aarch64 host).
+        uv_binary = await uv.get_uv(**implicitly())
+        uv_exe_path = uv_binary.path
 
         # Build complete pyproject.toml with all dependencies and configuration
         pyproject_toml = "pyproject.toml"
@@ -284,7 +242,6 @@ async def generate_lockfile(
                     description=f"Generate lockfile for {req.resolve_name}",
                     level=LogLevel.DEBUG,
                     cache_scope=ProcessCacheScope.PER_SESSION,
-                    immutable_input_digests={uv_tool_relpath: uv_tool.digest},
                 )
             )
         )
@@ -310,7 +267,6 @@ async def generate_lockfile(
                     description=f"Export pylock.toml for {req.resolve_name}",
                     level=LogLevel.DEBUG,
                     cache_scope=ProcessCacheScope.PER_SESSION,
-                    immutable_input_digests={uv_tool_relpath: uv_tool.digest},
                 )
             )
         )
@@ -606,6 +562,7 @@ async def python_lockfile_synthetic_targets(
 def rules():
     return (
         *collect_rules(),
+        *uv.rules(),
         UnionRule(GenerateLockfile, GeneratePythonLockfile),
         UnionRule(KnownUserResolveNamesRequest, KnownPythonUserResolveNamesRequest),
         UnionRule(RequestedUserResolveNames, RequestedPythonUserResolveNames),

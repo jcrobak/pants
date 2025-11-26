@@ -3,8 +3,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from pants.core.util_rules.external_tool import ExternalTool
+from pants.core.util_rules.system_binaries import (
+    BinaryPath,
+    BinaryPathRequest,
+    BinaryPathTest,
+    SystemBinariesSubsystem,
+    find_binary,
+)
 from pants.engine.platform import Platform
+from pants.engine.rules import collect_rules, implicitly, rule
+from pants.util.logging import LogLevel
 
 
 class Uv(ExternalTool):
@@ -48,5 +59,39 @@ class Uv(ExternalTool):
         }
         triple = plat_to_triple.get(plat.value, plat.value)
         return f"./uv-{triple}/uv"
+
+
+@dataclass(frozen=True)
+class UvBinary(BinaryPath):
+    """The `uv` binary found on the system."""
+
+
+@rule(desc="Finding the `uv` binary", level=LogLevel.DEBUG)
+async def get_uv(
+    system_binaries_env: SystemBinariesSubsystem.EnvironmentAware,
+) -> UvBinary:
+    """Find the uv binary on the system.
+
+    This uses the system binary approach (similar to Docker) rather than downloading,
+    which is necessary for cross-platform builds where the downloaded binary may not
+    match the execution environment (e.g., x86_64 image running on aarch64 host).
+    """
+    search_path = system_binaries_env.system_binary_paths
+
+    request = BinaryPathRequest(
+        binary_name="uv",
+        search_path=search_path,
+        test=BinaryPathTest(args=["--version"]),
+    )
+    paths = await find_binary(request, **implicitly())
+    first_path = paths.first_path_or_raise(
+        request, rationale="generate Python lockfiles with pylock format"
+    )
+
+    return UvBinary(first_path.path, first_path.fingerprint)
+
+
+def rules():
+    return collect_rules()
 
 
