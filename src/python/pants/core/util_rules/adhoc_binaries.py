@@ -75,7 +75,7 @@ async def download_python_binary(
     download_result = await execute_process_or_raise(
         **implicitly(
             Process(
-                argv=[tar_binary.path, "-xvf", filename],
+                argv=[tar_binary.path, "--exclude", "python/share/terminfo", "--no-same-owner", "--no-same-permissions", "-xf", filename],
                 input_digest=python_archive,
                 env={"PATH": os.pathsep.join(system_binaries_environment.system_binary_paths)},
                 description="Extract Pants' execution Python",
