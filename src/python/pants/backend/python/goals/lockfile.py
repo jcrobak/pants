@@ -62,6 +62,7 @@ from pants.util.logging import LogLevel
 from pants.util.ordered_set import FrozenOrderedSet
 from pants.util.pip_requirement import PipRequirement
 from pants.util.strutil import softwrap
+from pants.backend.python.util_rules import uv
 
 logger = logging.getLogger(__name__)
 
