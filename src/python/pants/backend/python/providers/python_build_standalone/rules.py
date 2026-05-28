@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import os
 import posixpath
 import re
 import shlex
@@ -28,11 +29,7 @@ from pants.backend.python.util_rules.interpreter_constraints import InterpreterC
 from pants.backend.python.util_rules.pex import PythonProvider
 from pants.backend.python.util_rules.pex import rules as pex_rules
 from pants.backend.python.util_rules.pex_environment import PythonExecutable
-from pants.core.util_rules.external_tool import (
-    ExternalToolError,
-    ExternalToolRequest,
-    download_external_tool,
-)
+from pants.core.util_rules.external_tool import ExternalToolError
 from pants.core.util_rules.external_tool import rules as external_tools_rules
 from pants.core.util_rules.system_binaries import (
     CpBinary,
@@ -41,12 +38,20 @@ from pants.core.util_rules.system_binaries import (
     RealpathBinary,
     RmBinary,
     ShBinary,
+    SystemBinariesSubsystem,
+    TarBinary,
     TestBinary,
 )
+from pants.engine.download_file import download_file
 from pants.engine.fs import DownloadFile
 from pants.engine.internals.native_engine import FileDigest
 from pants.engine.platform import Platform
-from pants.engine.process import Process, ProcessCacheScope, fallible_to_exec_result_or_raise
+from pants.engine.process import (
+    Process,
+    ProcessCacheScope,
+    execute_process_or_raise,
+    fallible_to_exec_result_or_raise,
+)
 from pants.engine.rules import collect_rules, implicitly, rule
 from pants.engine.unions import UnionRule
 from pants.option.errors import OptionsError
@@ -527,6 +532,8 @@ async def get_python(
     rm: RmBinary,
     test: TestBinary,
     realpath: RealpathBinary,
+    tar_binary: TarBinary,
+    system_binaries_environment: SystemBinariesSubsystem.EnvironmentAware,
 ) -> PythonExecutable:
     versions_info = pbs_subsystem.get_all_pbs_pythons()
 
@@ -538,16 +545,38 @@ async def get_python(
         pbs_subsystem.release_constraints,
     )
 
-    downloaded_python = await download_external_tool(
-        ExternalToolRequest(
-            DownloadFile(
-                pbs_py_info["url"],
-                FileDigest(
-                    pbs_py_info["sha256"],
-                    pbs_py_info["size"],
-                ),
-            ),
-            "python/bin/python3",
+    pbs_url = pbs_py_info["url"]
+    pbs_filename = pbs_url.rsplit("/", 1)[-1]
+    pbs_archive_digest = await download_file(
+        DownloadFile(
+            pbs_url,
+            FileDigest(pbs_py_info["sha256"], pbs_py_info["size"]),
+        ),
+        **implicitly(),
+    )
+
+    # Extract the PBS tarball ourselves rather than using `download_external_tool`/
+    # `maybe_extract_archive` so we can pass `--exclude=python/share/terminfo*`. PBS bundles the
+    # ncurses terminfo database built with `--enable-symlinks`, so it contains alias symlinks like
+    # `share/terminfo/N/NCR260VT300WPP -> ../n/ncr260vt300wpp`. On a case-insensitive filesystem this
+    # leads to an infinite symlink loop. The bundled copy is unused at runtime since terminfo
+    # lookups find the system database first.
+    # Upstream PBS bug: https://github.com/astral-sh/python-build-standalone/issues/231
+    downloaded_python = await execute_process_or_raise(
+        **implicitly(
+            Process(
+                argv=[
+                    tar_binary.path,
+                    "-xf",
+                    pbs_filename,
+                    "--exclude=python/share/terminfo*",
+                ],
+                input_digest=pbs_archive_digest,
+                env={"PATH": os.pathsep.join(system_binaries_environment.system_binary_paths)},
+                description=f"Extract Python Build Standalone {python_version}",
+                level=LogLevel.DEBUG,
+                output_directories=("python",),
+            )
         )
     )
 
@@ -634,7 +663,7 @@ async def get_python(
                     """,
                 ],
                 level=LogLevel.DEBUG,
-                input_digest=downloaded_python.digest,
+                input_digest=downloaded_python.output_digest,
                 description=f"Install Python {python_version}",
                 append_only_caches=PBS_APPEND_ONLY_CACHES,
                 # Don't cache, we want this to always be run so that we can assume for the rest of the

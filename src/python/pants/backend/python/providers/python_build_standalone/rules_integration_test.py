@@ -105,6 +105,33 @@ def test_using_pbs(rule_runner, py_version):
     assert not version.startswith("3.9.6")
 
 
+def test_terminfo_excluded(rule_runner):
+    """The bundled `share/terminfo` database is excluded when extracting the PBS tarball.
+
+    Its `--enable-symlinks` alias entries (e.g. `share/terminfo/N/NCR260VT300WPP ->
+    ../n/ncr260vt300wpp`) are self-referential on a case-insensitive filesystem, which breaks
+    extraction onto e.g. a macOS VM's VirtioFS bind mount. See:
+    https://github.com/astral-sh/python-build-standalone/issues/231
+    """
+    rule_runner.write_files(
+        {
+            "src/app.py": dedent(
+                """\
+                import os
+                import sys
+
+                print(os.path.isdir(os.path.join(sys.base_prefix, "share", "terminfo")))
+                """
+            ),
+            "src/BUILD": "python_sources(interpreter_constraints=['==3.9.*'])",
+        }
+    )
+
+    target = rule_runner.get_target(Address("src", relative_file_path="app.py"))
+    stdout = run_run_request(rule_runner, target)
+    assert stdout.splitlines()[-1] == "False"
+
+
 def test_useful_error(rule_runner):
     rule_runner.write_files(
         {
